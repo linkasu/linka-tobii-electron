@@ -24,6 +24,13 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run test:pack
+      - name: Test the actual published layout before creating a release tag
+        shell: bash
+        run: |
+          npm pack --ignore-scripts
+          mkdir .pack-test
+          tar -xzf linkasu-tobii-electron-*.tgz -C .pack-test
+          node --test .pack-test/package/tests/*.test.cjs
       - name: Build native addon
         run: npm run native:build
       - name: Load native addon
