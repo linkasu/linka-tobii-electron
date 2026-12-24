@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from "child_process";
 import { Socket } from "net";
 import { tmpdir } from "os";
 import { mkdir, readFile, rm, writeFile } from "fs/promises";
+import { watch, type FSWatcher } from "fs";
 import { join } from "path";
 import { resolvePackageExtraResource } from "./resolvePackageExtraResource";
 import type { EyeTrackerBound, EyeTrackerDebugState, EyeTrackerGazePoint, EyeTrackerProcess, TobiiStatus } from "./EyeTrackerProcess";
@@ -92,6 +93,8 @@ const SERVICE_RECONNECT_MAX_MS = 5000;
 export type TobiiFreeTrackerProcessOptions = {
   resolveExtraResource?: (...segments: string[]) => string;
   socketName?: string;
+  calibrationDirectory?: string;
+  observeOnly?: boolean;
 };
 
 export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerProcess {
@@ -123,8 +126,13 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
   private pending = new Map<number, PendingRequest>();
   private readyWaiters: PendingReady[] = [];
   private readonly socketPath: string = "";
-  private readonly calibrationPath = join(app.getPath("userData"), "tobiifree-calibration.bin");
-  private readonly softwareCalibrationPath = join(app.getPath("userData"), "tobiifree-software-calibration.json");
+  private readonly calibrationDirectory: string;
+  private readonly calibrationPath: string;
+  private readonly softwareCalibrationPath: string;
+  private readonly observeOnly: boolean;
+  private calibrationWatcher?: FSWatcher;
+  private calibrationLoadId = 0;
+  private calibrationLoad?: Promise<void>;
   private softwareCalibration?: SoftwareCalibration;
   private calibrationSamples: SoftwareCalibrationSample[] = [];
   private recentGazePoints: RecentGazePoint[] = [];
@@ -140,10 +148,18 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
   constructor (options: TobiiFreeTrackerProcessOptions = {}) {
     super();
     this.resolveExtraResource = options.resolveExtraResource || resolvePackageExtraResource;
+    this.calibrationDirectory = options.calibrationDirectory ?? app.getPath("userData");
+    this.calibrationPath = join(this.calibrationDirectory, "tobiifree-calibration.bin");
+    this.softwareCalibrationPath = join(this.calibrationDirectory, "tobiifree-software-calibration.json");
+    this.observeOnly = options.observeOnly ?? false;
     const socketName = options.socketName || "su.linka.tobii";
     this.socketPath = process.env.TOBIIFREE_SERVICE_SOCKET || join(tmpdir(), `${socketName}.${typeof process.getuid === "function" ? process.getuid() : "user"}.sock`);
     this.status.socketPath = this.socketPath;
     this.connectToService();
+    if (this.observeOnly) {
+      this.watchSoftwareCalibration();
+      void this.loadSoftwareCalibration();
+    }
   }
 
   on<K extends TobiiFreeEventName> (event: K, listener: (...args: TobiiFreeEvents[K]) => void): this {
@@ -177,6 +193,10 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
   setScreenRect (x: number, y: number, width: number, height: number) {
     this.screenRect = { x, y, width, height };
     this.displayLogged = false;
+    if (this.observeOnly) {
+      this.softwareCalibration = undefined;
+      void this.loadSoftwareCalibration();
+    }
   }
 
   setDebugEnabled (value: boolean) {
@@ -189,6 +209,9 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
 
   destroy () {
     this.destroyed = true;
+    this.calibrationLoadId += 1;
+    this.calibrationWatcher?.close();
+    this.calibrationWatcher = undefined;
     this.resetTarget(true);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.socket?.destroy();
@@ -206,25 +229,32 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
   }
 
   async startCalibration () {
+    this.requireController();
     this.resetTarget(true);
     this.calibrationSamples = [];
     await this.sendCommand("calibration.start");
   }
 
   async addCalibrationPoint (x: number, y: number) {
+    this.requireController();
     this.rememberSoftwareCalibrationPoint({ x, y });
     await this.sendCommand("calibration.addPoint", { x, y });
   }
 
   async finishCalibration () {
+    this.requireController();
     const blobBase64 = await this.sendCommand("calibration.finish", undefined, 30000);
     if (!blobBase64) return;
-    await mkdir(app.getPath("userData"), { recursive: true });
+    await mkdir(this.calibrationDirectory, { recursive: true });
     await writeFile(this.calibrationPath, Buffer.from(blobBase64, "base64"));
     await this.saveSoftwareCalibration();
   }
 
   async applySavedCalibration () {
+    if (this.observeOnly) {
+      await this.loadSoftwareCalibration();
+      return !!this.softwareCalibration;
+    }
     let hardwareCalibrationApplied = false;
     try {
       const blob = await readFile(this.calibrationPath);
@@ -241,6 +271,7 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
   }
 
   restartService () {
+    this.requireController();
     this.socket?.destroy();
     this.helperReady = false;
     this.rejectPending(new Error("Tobii service restart requested"));
@@ -383,7 +414,8 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
     try {
       message = JSON.parse(line) as HelperMessage;
     } catch {
-      console.warn("[tobiifree-helper] invalid json", line);
+      console.warn("[tobiifree-helper] invalid json");
+      if (this.debugEnabled) console.warn("[tobiifree-helper] invalid json payload", line);
       return;
     }
     if (message.type === "status") {
@@ -395,8 +427,12 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
       return;
     }
     if (message.type === "gaze") {
-      this.updateStatus({ lastGazeAt: message.timestamp || Date.now(), deviceFound: true });
-      this.onGaze(`${message.x},${message.y}`);
+      if (this.observeOnly && !Number.isFinite(message.timestamp)) {
+        this.resetTarget();
+        return;
+      }
+      this.updateStatus({ lastGazeAt: this.observeOnly ? message.timestamp : message.timestamp || Date.now(), deviceFound: true });
+      this.onGaze(`${message.x},${message.y}`, message.timestamp);
       return;
     }
     if (message.type === "invalid") {
@@ -404,7 +440,10 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
       return;
     }
     if (message.type === "diagnostic") {
-      if (message.level === "error") console.warn("[tobiifree-helper]", message.message, message.data);
+      if (message.level === "error") {
+        console.warn("[tobiifree-helper] diagnostic error");
+        if (this.debugEnabled) console.warn("[tobiifree-helper]", message.message, message.data);
+      }
       return;
     }
     if (message.type !== "response" || message.id === undefined) return;
@@ -502,13 +541,18 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
   }
 
   private maybeAutoApplySavedCalibration () {
+    if (this.observeOnly) return;
     const now = Date.now();
     if (now - this.lastAutoApplyAt < 10000) return;
     this.lastAutoApplyAt = now;
     void this.applySavedCalibration().catch((error) => console.warn("[tobiifree-helper] could not auto-apply saved calibration", error));
   }
 
-  private onGaze (payload: string) {
+  private onGaze (payload: string, timestamp = Number.NaN) {
+    if (this.observeOnly && !Number.isFinite(timestamp)) {
+      this.resetTarget();
+      return;
+    }
     const [x, y] = payload.split(",").map(Number);
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
       this.resetTarget();
@@ -516,7 +560,7 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
     }
 
     const rawPoint = { x, y };
-    this.rememberRecentGazePoint(rawPoint);
+    if (!this.observeOnly) this.rememberRecentGazePoint(rawPoint);
     const calibratedPoint = this.applySoftwareCalibration(rawPoint);
     const normalizedPoint = {
       x: this.clamp01(calibratedPoint.x),
@@ -529,7 +573,7 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
       y: screenPoint.y,
       valid: true,
       source: "tobii",
-      timestamp: Date.now()
+      timestamp: this.observeOnly ? timestamp : Date.now()
     });
     const index = this.bounds.findIndex((bound) => {
       return hitPoint.x >= bound.x && hitPoint.x <= bound.x + bound.width &&
@@ -537,7 +581,7 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
     });
     this.gazeSamples += 1;
     this.emitDebugState(rawPoint, normalizedPoint, screenPoint, index);
-    if (this.gazeSamples === 1 || this.gazeSamples % 120 === 0) {
+    if (this.debugEnabled && (this.gazeSamples === 1 || this.gazeSamples % 120 === 0)) {
       console.warn("[tobiifree-helper] gaze sample", {
         raw: rawPoint,
         normalized: normalizedPoint,
@@ -560,7 +604,7 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
 
   private toScaledScreenPoint (x: number, y: number) {
     const display = screen.getPrimaryDisplay();
-    if (!this.displayLogged) {
+    if (this.debugEnabled && !this.displayLogged) {
       this.displayLogged = true;
       console.warn("[tobiifree-helper] display metrics", {
         bounds: display.bounds,
@@ -609,14 +653,14 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
     const now = Date.now();
     const samples = this.recentGazePoints.filter((point) => now - point.time < 1200);
     if (samples.length === 0) {
-      console.warn("[tobiifree-helper] no recent gaze samples for software calibration", { target });
+      if (this.debugEnabled) console.warn("[tobiifree-helper] no recent gaze samples for software calibration", { target });
       return;
     }
     const raw = samples.reduce((acc, point) => ({ x: acc.x + point.x, y: acc.y + point.y }), { x: 0, y: 0 });
     raw.x /= samples.length;
     raw.y /= samples.length;
     this.calibrationSamples.push({ raw, target });
-    console.warn("[tobiifree-helper] software calibration point", { raw, target, samples: samples.length });
+    if (this.debugEnabled) console.warn("[tobiifree-helper] software calibration point", { raw, target, samples: samples.length });
   }
 
   private async saveSoftwareCalibration () {
@@ -626,21 +670,55 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
     }
     const calibration = this.fitSoftwareCalibration(this.calibrationSamples);
     this.softwareCalibration = calibration;
-    await mkdir(app.getPath("userData"), { recursive: true });
+    await mkdir(this.calibrationDirectory, { recursive: true });
     await writeFile(this.softwareCalibrationPath, JSON.stringify(calibration, undefined, 2));
-    console.warn("[tobiifree-helper] software calibration saved", calibration);
+    if (this.debugEnabled) console.warn("[tobiifree-helper] software calibration saved", calibration);
   }
 
-  private async loadSoftwareCalibration () {
+  private requireController () {
+    if (this.observeOnly) throw new Error("Tobii observe-only mode does not allow calibration or service restart");
+  }
+
+  private watchSoftwareCalibration () {
     try {
-      const calibration = JSON.parse(await readFile(this.softwareCalibrationPath, "utf8")) as Partial<SoftwareCalibration>;
+      this.calibrationWatcher = watch(this.calibrationDirectory, { persistent: false }, (_event, filename) => {
+        if (!this.destroyed && (!filename || filename.toString() === "tobiifree-software-calibration.json")) {
+          void this.loadSoftwareCalibration();
+        }
+      });
+      this.calibrationWatcher.on("error", () => {
+        console.warn("[tobiifree-helper] software calibration watch failed");
+      });
+    } catch {
+      // shortcut: the shared directory must exist at startup; recreate the observer if it is created later.
+      console.warn("[tobiifree-helper] software calibration watch unavailable");
+    }
+  }
+
+  private loadSoftwareCalibration (): Promise<void> {
+    const loadId = ++this.calibrationLoadId;
+    this.calibrationLoad = this.readSoftwareCalibration(loadId);
+    return this.calibrationLoad;
+  }
+
+  private async readSoftwareCalibration (loadId: number): Promise<void> {
+    try {
+      const contents = await readFile(this.softwareCalibrationPath, "utf8");
+      if (this.destroyed) return;
+      if (loadId !== this.calibrationLoadId) return this.calibrationLoad;
+      const calibration = JSON.parse(contents) as Partial<SoftwareCalibration>;
+      if (this.observeOnly) {
+        this.softwareCalibration = this.transformObserverCalibration(calibration);
+        if (this.debugEnabled) console.warn("[tobiifree-helper] software calibration loaded", this.softwareCalibration);
+        return;
+      }
       if (calibration.version !== 2 || !calibration.x || !calibration.y || !calibration.samples) {
-        console.warn("[tobiifree-helper] ignoring old software calibration", calibration);
+        if (this.debugEnabled) console.warn("[tobiifree-helper] ignoring old software calibration", calibration);
         this.softwareCalibration = undefined;
         return;
       }
       if (!calibration.context || !this.isCalibrationContextCompatible(calibration.context)) {
-        console.warn("[tobiifree-helper] ignoring software calibration for different display", {
+        if (this.debugEnabled) console.warn("[tobiifree-helper] ignoring software calibration for different display", {
           saved: calibration.context,
           current: this.createSoftwareCalibrationContext()
         });
@@ -648,16 +726,48 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
         return;
       }
       this.softwareCalibration = calibration as SoftwareCalibration;
-      console.warn("[tobiifree-helper] software calibration loaded", this.softwareCalibration);
+      if (this.debugEnabled) console.warn("[tobiifree-helper] software calibration loaded", this.softwareCalibration);
     } catch (error) {
+      if (this.destroyed) return;
+      if (loadId !== this.calibrationLoadId) return this.calibrationLoad;
       if (error instanceof Error && "code" in error && error.code === "ENOENT") {
         this.softwareCalibration = undefined;
         console.warn("[tobiifree-helper] no software calibration found; using raw gaze mapping");
         return;
       }
-      console.warn("[tobiifree-helper] could not load software calibration", error);
+      console.warn("[tobiifree-helper] could not load software calibration");
+      if (this.debugEnabled) console.warn("[tobiifree-helper] software calibration load error", error);
       this.softwareCalibration = undefined;
     }
+  }
+
+  private transformObserverCalibration (calibration: Partial<SoftwareCalibration>): SoftwareCalibration | undefined {
+    const current = this.createSoftwareCalibrationContext();
+    const context = calibration.context;
+    const validRect = (rect?: RectLike) => !!rect &&
+      [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) && rect.width > 0 && rect.height > 0;
+    if (calibration.version !== 2 || !calibration.x || !calibration.y ||
+      ![calibration.x.a, calibration.x.b, calibration.y.a, calibration.y.b].every(Number.isFinite) ||
+      !context?.display || !validRect(context.screenRect) || !validRect(current.screenRect) ||
+      !validRect(context.display.bounds) || !validRect(context.display.workArea) ||
+      !validRect(current.display.bounds) || !validRect(current.display.workArea) ||
+      !Number.isFinite(context.display.scaleFactor) || context.display.scaleFactor <= 0 ||
+      !Number.isFinite(current.display.scaleFactor) || current.display.scaleFactor <= 0 ||
+      Math.abs(context.display.scaleFactor - current.display.scaleFactor) >= 0.001 ||
+      !this.areRectsClose(context.display.bounds, current.display.bounds, 2) ||
+      !this.areRectsClose(context.display.workArea, current.display.workArea, 2)) return undefined;
+    const saved = context.screenRect;
+    const rect = current.screenRect;
+    const x = {
+      a: calibration.x.a * saved.width / rect.width,
+      b: (saved.x - rect.x + saved.width * calibration.x.b) / rect.width
+    };
+    const y = {
+      a: calibration.y.a * saved.height / rect.height,
+      b: (saved.y - rect.y + saved.height * calibration.y.b) / rect.height
+    };
+    if (![x.a, x.b, y.a, y.b].every(Number.isFinite)) return undefined;
+    return { version: 2, x, y, samples: [], context: current };
   }
 
   private fitSoftwareCalibration (samples: SoftwareCalibrationSample[]): SoftwareCalibration {
