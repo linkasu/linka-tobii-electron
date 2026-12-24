@@ -3,7 +3,7 @@ import { app, screen } from "electron";
 import { spawn, type ChildProcess } from "child_process";
 import { Socket } from "net";
 import { tmpdir } from "os";
-import { mkdir, readFile, rm, writeFile } from "fs/promises";
+import { mkdir, readFile, writeFile } from "fs/promises";
 import { watch, type FSWatcher } from "fs";
 import { join } from "path";
 import { resolvePackageExtraResource } from "./resolvePackageExtraResource";
@@ -304,9 +304,6 @@ export class TobiiFreeTrackerProcess extends EventEmitter implements EyeTrackerP
     });
     socket.on("data", (chunk) => this.onSocketData(chunk.toString()));
     socket.on("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "ECONNREFUSED") {
-        void rm(this.socketPath, { force: true });
-      }
       console.warn("[tobiifree-helper] socket error", error.message);
       if (!connected) this.startService();
       this.updateStatus({

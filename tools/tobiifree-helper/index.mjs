@@ -1,5 +1,6 @@
 import net from "node:net";
-import { mkdir, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 
 const sdkModule = process.env.TOBIIFREE_SDK_MODULE || new URL("../tobiifree-sdk/dist/index.js", import.meta.url).href;
@@ -22,9 +23,15 @@ const DEFAULT_DISPLAY_AREA = {
 };
 
 let source;
+let sourceClosing;
+let serviceSourceOpening;
 let stdinBuffer = "";
 let invalidSamples = 0;
 let serviceServer;
+let serviceLock;
+let ownsSocket = false;
+let serviceStarting;
+let serviceStopPromise;
 let serviceStopping = false;
 let serviceReconnectAttempt = 0;
 let lastServiceSampleAt = 0;
@@ -248,15 +255,15 @@ async function createDirectUsbSource () {
   source.subscribeToGaze(writeSample);
 }
 
-async function closeSource () {
+function closeSource () {
+  if (sourceClosing) return sourceClosing;
   const current = source;
   source = undefined;
-  if (!current?.close) return;
-  try {
-    await current.close();
-  } catch (error) {
+  if (!current?.close) return Promise.resolve();
+  sourceClosing = Promise.resolve().then(() => current.close()).catch((error) => {
     logDiagnostic("source close failed", { error: error instanceof Error ? error.message : String(error) });
-  }
+  }).finally(() => { sourceClosing = undefined; });
+  return sourceClosing;
 }
 
 async function startDirectUsbMode () {
@@ -336,10 +343,40 @@ function startCommandReader () {
 }
 
 async function startServiceMode () {
+  if (process.platform !== "darwin") throw new Error("Tobii socket service requires Darwin BSD O_EXLOCK");
   if (!serviceSocketPath) throw new Error("Missing --socket for Tobii service mode");
 
-  await mkdir(dirname(serviceSocketPath), { recursive: true });
-  await rm(serviceSocketPath, { force: true });
+  const parentPath = dirname(serviceSocketPath);
+  await mkdir(parentPath, { recursive: true, mode: 0o700 });
+  const parent = await lstat(parentPath);
+  if (!parent.isDirectory() || parent.uid !== process.getuid() || (parent.mode & 0o077) !== 0) {
+    throw new Error("Tobii service socket requires a private owned directory");
+  }
+  try {
+    // Darwin sys/fcntl.h: O_EXLOCK; Node does not expose this BSD flag.
+    const O_EXLOCK = 0x00000020;
+    serviceLock = await open(`${serviceSocketPath}.lock`,
+      constants.O_CREAT | constants.O_RDWR | constants.O_NONBLOCK | constants.O_NOFOLLOW | O_EXLOCK, 0o600);
+  } catch (error) {
+    if (error.code === "EAGAIN") return;
+    throw error;
+  }
+  const lock = await serviceLock.stat();
+  if (!lock.isFile() || lock.nlink !== 1 || lock.uid !== process.getuid() || (lock.mode & 0o077) !== 0) {
+    throw new Error("Unsafe Tobii service lock file");
+  }
+
+  const existing = await statSocket();
+  if (existing) {
+    if (await isServiceListening()) {
+      return;
+    }
+    const stale = await statSocket();
+    if (stale) {
+      if (stale.ino !== existing.ino || stale.dev !== existing.dev) throw new Error("Tobii service socket changed during recovery");
+      await rm(serviceSocketPath);
+    }
+  }
 
   serviceServer = net.createServer((client) => {
     serviceClients.add(client);
@@ -371,6 +408,7 @@ async function startServiceMode () {
   await new Promise((resolve, reject) => {
     serviceServer.once("error", reject);
     serviceServer.listen(serviceSocketPath, () => {
+      ownsSocket = true;
       serviceServer.off("error", reject);
       resolve();
     });
@@ -380,6 +418,36 @@ async function startServiceMode () {
   void runServiceUsbLoop();
 }
 
+async function statSocket () {
+  let metadata;
+  try {
+    metadata = await lstat(serviceSocketPath);
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (!metadata.isSocket() || metadata.uid !== process.getuid()) {
+    throw new Error("Unsafe Tobii service socket path");
+  }
+  return metadata;
+}
+
+function isServiceListening () {
+  return new Promise((resolve, reject) => {
+    const client = net.createConnection(serviceSocketPath);
+    client.setTimeout(1500, () => {
+      client.destroy();
+      reject(new Error("Tobii service socket probe timed out"));
+    });
+    client.once("connect", () => { client.destroy(); resolve(true); });
+    client.once("error", (error) => {
+      client.destroy();
+      if (error.code === "ECONNREFUSED" || error.code === "ENOENT") resolve(false);
+      else reject(error);
+    });
+  });
+}
+
 async function runServiceUsbLoop () {
   while (!serviceStopping) {
     try {
@@ -387,7 +455,10 @@ async function runServiceUsbLoop () {
       setStatus("connecting", "Подключение к Tobii", { deviceFound: false });
       lastServiceSampleAt = Date.now();
       await closeSource();
-      await createDirectUsbSource();
+      if (serviceStopping) return;
+      serviceSourceOpening = createDirectUsbSource();
+      await serviceSourceOpening;
+      if (serviceStopping) return;
       serviceReconnectAttempt = 0;
       setStatus("connected", "Tobii подключён", { deviceFound: true });
       await waitForServiceStaleOrStop();
@@ -428,22 +499,36 @@ function delay (durationMs) {
   return new Promise((resolve) => setTimeout(resolve, durationMs));
 }
 
-async function stopService () {
+function stopService () {
+  if (serviceStopPromise) return serviceStopPromise;
   serviceStopping = true;
-  for (const client of serviceClients) client.destroy();
-  serviceClients.clear();
-  await closeSource();
-  if (serviceServer) {
-    await new Promise((resolve) => serviceServer.close(resolve));
-  }
-  if (serviceSocketPath) await rm(serviceSocketPath, { force: true });
+  serviceStopPromise = (async () => {
+    try {
+      await serviceStarting?.catch(() => {});
+      if (ownsSocket) {
+        for (const client of serviceClients) client.destroy();
+        serviceClients.clear();
+        await serviceSourceOpening?.catch(() => {});
+        await closeSource();
+        await new Promise((resolve) => serviceServer.close(resolve));
+        await rm(serviceSocketPath, { force: true });
+        ownsSocket = false;
+      }
+    } finally {
+      await serviceLock?.close();
+      serviceLock = undefined;
+    }
+  })();
+  return serviceStopPromise;
 }
 
 try {
   if (serviceMode) {
     process.on("SIGTERM", () => void stopService().finally(() => process.exit(0)));
     process.on("SIGINT", () => void stopService().finally(() => process.exit(0)));
-    await startServiceMode();
+    serviceStarting = startServiceMode();
+    await serviceStarting;
+    if (!ownsSocket) await stopService();
   } else {
     startCommandReader();
     if (daemonUrl) {
@@ -454,5 +539,6 @@ try {
   }
 } catch (error) {
   writeError(error);
+  if (serviceMode) await stopService();
   process.exitCode = 1;
 }

@@ -13,6 +13,8 @@ Shared Electron Tobii integration for LINKa apps.
 
 Consumers must include package helper resources in `electron-builder.extraResources` and unpack native addon files when needed. Use `getTobiiExtraResources()` and `getTobiiAsarUnpackPatterns()` from `@linkasu/tobii-electron/electron-builder`.
 
+The native addon is explicit opt-in: run `npm run native:build` with the root developer dependencies installed; consumers do not auto-install the native subpackage.
+
 ## Лицензия
 
 Собственный программный код LINKa в этом репозитории распространяется на условиях
