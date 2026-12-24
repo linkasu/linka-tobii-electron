@@ -1,6 +1,6 @@
 {
   "name": "@linkasu/tobii-electron",
-  "version": "0.2.18",
+  "version": "0.2.19",
   "description": "Shared Electron Tobii eye-tracker integration for LINKa apps",
   "author": "ibakaidov",
   "license": "GPL-3.0-or-later",
@@ -67,15 +67,15 @@
   },
   "dependencies": {
     "eyelog": "linkasu/node-eyelog#41e8280",
+    "node-gyp-build": "^4.8.4",
     "usb": "^2.17.0",
     "uuid": "^14.0.0"
-  },
-  "optionalDependencies": {
-    "@linka/tobiifree-native": "file:native/tobiifree-native"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",
     "electron": "^42.0.0",
+    "node-addon-api": ">=1.7.2 <9",
+    "node-gyp": "^11.5.0",
     "typescript": "^5.9.3"
   },
   "peerDependencies": {

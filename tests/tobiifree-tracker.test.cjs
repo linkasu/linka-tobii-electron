@@ -51,6 +51,20 @@ function setup(userData, options = {}, dependencies = {}) {
   return { tracker: new exports.Tracker(options), warnings, watchers, watchOptions, display };
 }
 
+test("ECONNREFUSED never unlinks the shared service socket", (t) => {
+  const removed = [];
+  const { tracker } = setup("/unused", {}, {
+    "fs/promises": {
+      ...require("node:fs/promises"),
+      rm: async (...args) => { removed.push(args); }
+    }
+  });
+  t.after(() => tracker.destroy());
+  tracker.startService = () => {};
+  tracker.socket.emit("error", Object.assign(new Error("refused"), { code: "ECONNREFUSED" }));
+  assert.deepEqual(removed, []);
+});
+
 for (const shared of [false, true]) {
   test(`calibration load/save uses ${shared ? "explicit shared directory" : "userData by default"}`, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "tobiifree-test-"));

@@ -183,6 +183,6 @@ export class NativeTobiiTrackerProcess extends EventEmitter implements EyeTracke
 }
 
 function loadNativeTobiiModule (): NativeTobiiModule {
-  // createRequire keeps Windows/Linux builds from resolving the macOS-only optional dependency at bundle time.
-  return requireNative("@linka/tobiifree-native") as NativeTobiiModule;
+  // createRequire keeps the opt-in native addon out of bundle-time resolution.
+  return requireNative("../../native/tobiifree-native") as NativeTobiiModule;
 }
