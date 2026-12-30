@@ -9,6 +9,17 @@ type IpcRendererLike = {
   send(channel: string, data?: unknown): void;
 };
 
+type GamepadInputState = {
+  id: string;
+  buttons: boolean[];
+  joystickActivation: boolean;
+  enabled: boolean;
+  axesArmed: boolean;
+  axis?: number;
+  direction: number;
+  nextRepeat: number;
+};
+
 export type PageWatcherOptions = {
   className?: string;
   ipcRenderer?: IpcRendererLike;
@@ -67,7 +78,8 @@ export class PageWatcher {
   };
 
   private lastElement?: Element;
-  private gamepadButtonsMap = new Map<string, boolean[]>();
+  private gamepadStates = new Map<number, GamepadInputState>();
+  private destroyed = false;
   private animationFrame?: number;
   private elements: BrowserElementsState = {
     id: "",
@@ -99,10 +111,13 @@ export class PageWatcher {
   }
 
   destroy () {
+    this.destroyed = true;
+    this.gamepadStates.clear();
     window.removeEventListener("resize", this.onResize);
     window.removeEventListener("keydown", this.onKeyDown);
     this.observer.disconnect();
     if (this.animationFrame !== undefined) cancelAnimationFrame(this.animationFrame);
+    this.animationFrame = undefined;
     this.off("eye-enter", this.onEyeEnter);
     this.off("eye-exit", this.onEyeExit);
     this.off("eye-click", this.onEyeClick);
@@ -110,6 +125,7 @@ export class PageWatcher {
   }
 
   watchElementsChange (force = false) {
+    if (this.destroyed) return;
     const eyes = [...document.getElementsByClassName(this.className)];
     const bounds = eyes.map((el) => el.getBoundingClientRect());
     if (!force) {
@@ -127,24 +143,30 @@ export class PageWatcher {
     this.ipcRenderer.send("eye-elements", JSON.parse(JSON.stringify(this.elements)));
   }
 
-  onKeyboard (code: string) {
+  onKeyboard (code: string): boolean {
+    if (this.destroyed) return false;
     const settings = this.getSettings();
     const joy = code.startsWith("joy");
     if ((!joy && !settings.keyboardActivation) || (joy && !settings.joystickActivation)) return false;
 
     const elements = document.getElementsByClassName(this.className);
-    const map = this.getKeyMapping();
-    let action: EyeTargetAction | null = null;
-    for (const key in map) {
-      const candidate = key as EyeTargetAction;
-      const mappedKeys = map[candidate] || [];
-      if (mappedKeys.includes(code)) {
-        action = candidate;
-        break;
-      }
-    }
+    const action = this.mappedAction(code);
     if (action === null) return false;
     if (this.lastElement?.getBoundingClientRect().width === 0) this.lastElement = undefined;
+    if (!settings.enabled) {
+      const lock = this.lastElement && this.isLocked(this.lastElement) && Array.from(elements).includes(this.lastElement)
+        ? this.lastElement : Array.from(elements).find((element) => this.isLocked(element));
+      if (!lock) return false;
+      if (this.lastElement !== lock) {
+        this.lastElement?.dispatchEvent(new CustomEvent("eye-exit", { detail: {} }));
+        if (this.destroyed) return true;
+        this.lastElement = lock;
+        lock.dispatchEvent(new CustomEvent("eye-enter", { detail: {} }));
+      } else if (action === "enter") {
+        this.clickWatch(lock, false, joy ? "joystick" : "keyboard");
+      }
+      return true;
+    }
     if (!this.lastElement && elements[0]) {
       this.lastElement = elements[0];
       this.lastElement.dispatchEvent(new CustomEvent("eye-enter", { detail: {} }));
@@ -153,10 +175,10 @@ export class PageWatcher {
     if (!this.lastElement) return true;
 
     if (action !== "enter") {
-      if (!settings.enabled) return false;
       const next = this.findNear(elements, action);
       if (!next) return true;
       this.lastElement.dispatchEvent(new CustomEvent("eye-exit", { detail: {} }));
+      if (this.destroyed) return true;
       this.lastElement = next;
       this.lastElement.dispatchEvent(new CustomEvent("eye-enter", { detail: {} }));
     } else {
@@ -166,18 +188,21 @@ export class PageWatcher {
   }
 
   clickWatch (el: Element, eye: boolean, source: "keyboard" | "joystick" = "keyboard") {
+    if (this.destroyed) return;
     const settings = this.getSettings();
+    const sourceEnabled = eye ? settings.eyeActivation
+      : source === "joystick" ? settings.joystickActivation : settings.keyboardActivation;
+    if (!settings.enabled && !this.isLocked(el)) return;
     if (eye && this.isEyeDisabled(el)) return;
-    if (!el.classList.contains("lock")) {
-      if (eye && !settings.eyeActivation) return;
-      if (!eye && !(source === "joystick" ? settings.joystickActivation : settings.keyboardActivation)) return;
-    }
+    if ((!this.isLocked(el) || (!settings.enabled && !eye)) && !sourceEnabled) return;
     el.dispatchEvent(new CustomEvent("click", { detail: {} }));
   }
 
   enterWatch (el?: Element) {
+    if (this.destroyed) return;
     const settings = this.getSettings();
     if (!el) return;
+    if (!settings.enabled && !this.isLocked(el)) return;
     if (this.isEyeDisabled(el)) return;
     if (!settings.eyeSelect && !this.isLocked(el)) return;
     this.lastElement = el;
@@ -185,6 +210,7 @@ export class PageWatcher {
   }
 
   exitWatch () {
+    if (this.destroyed) return;
     const settings = this.getSettings();
     if (!settings.eyeSelect && !this.isLocked(this.lastElement)) return;
     if (this.lastElement && this.isEyeDisabled(this.lastElement)) return;
@@ -192,22 +218,93 @@ export class PageWatcher {
     this.lastElement = undefined;
   }
 
-  private joystickCycle () {
+  private mappedAction (code: string): EyeTargetAction | null {
+    const map = this.getKeyMapping();
+    for (const key in map) {
+      const action = key as EyeTargetAction;
+      if ((map[action] || []).includes(code)) return action;
+    }
+    return null;
+  }
+
+  private dispatchJoystick (code: string, repeat: boolean): boolean {
+    if (this.destroyed) return true;
+    const event = new KeyboardEvent("joystick-keydown", { code, repeat, cancelable: true });
+    document.dispatchEvent(event);
+    if (!this.destroyed && !event.defaultPrevented) this.onKeyboard(code);
+    return event.defaultPrevented;
+  }
+
+  private joystickCycle (timestamp = performance.now()) {
+    if (this.destroyed) return;
+    this.animationFrame = undefined;
+    const settings = this.getSettings();
     const gamepads = navigator.getGamepads();
+    const present = new Set<number>();
     for (const gamepad of gamepads) {
-      if (!gamepad) continue;
+      if (!gamepad || gamepad.connected === false) continue;
+      present.add(gamepad.index);
       const buttons = gamepad.buttons.map(({ value }) => !!value);
-      const lasts = this.gamepadButtonsMap.get(gamepad.id);
-      if (lasts) {
+      let state = this.gamepadStates.get(gamepad.index);
+      if (!state || state.id !== gamepad.id || state.joystickActivation !== settings.joystickActivation ||
+        state.enabled !== settings.enabled) {
+        state = {
+          id: gamepad.id, buttons, joystickActivation: settings.joystickActivation,
+          enabled: settings.enabled, axesArmed: false, direction: 0, nextRepeat: 0
+        };
+        this.gamepadStates.set(gamepad.index, state);
+      } else {
+        const lasts = state.buttons;
+        state.buttons = buttons;
         for (let index = 0; index < buttons.length; index++) {
-          const pressed = buttons[index];
-          const last = lasts[index];
-          if (!last && pressed) this.onKeyboard(`joy${index}`);
+          if (!lasts[index] && buttons[index]) this.dispatchJoystick(`joy${index}`, false);
+          if (this.destroyed) return;
         }
       }
-      this.gamepadButtonsMap.set(gamepad.id, buttons);
+
+      const axes = gamepad.axes;
+      if (!axes.every((value) => Number.isFinite(value) && Math.abs(value) <= 1)) {
+        state.axesArmed = false;
+        state.axis = undefined;
+        continue;
+      }
+      if (!state.axesArmed) {
+        if (axes.every((value) => Math.abs(value) <= 0.25)) state.axesArmed = true;
+        continue;
+      }
+      let axis: number | undefined;
+      for (let index = 0; index < axes.length; index++) {
+        const magnitude = Math.abs(axes[index]);
+        const latched = index === state.axis && Math.sign(axes[index]) === state.direction && magnitude > 0.25;
+        if (magnitude < 0.5 && !latched) continue;
+        if (axis === undefined || magnitude > Math.abs(axes[axis]) ||
+          (magnitude === Math.abs(axes[axis]) && index === state.axis)) axis = index;
+      }
+      if (axis === undefined) {
+        state.axis = undefined;
+        continue;
+      }
+      const direction = Math.sign(axes[axis]);
+      const code = `joyaxis${axis}${direction > 0 ? "+" : "-"}`;
+      const edge = axis !== state.axis || direction !== state.direction;
+      state.axis = axis;
+      state.direction = direction;
+      if (!edge) {
+        const action = this.mappedAction(code);
+        if (action === null || action === "enter" || timestamp < state.nextRepeat) continue;
+      }
+      state.nextRepeat = timestamp + (edge ? 400 : 150);
+      const consumed = this.dispatchJoystick(code, !edge);
+      if (this.destroyed) return;
+      if (consumed) {
+        state.axesArmed = false;
+        state.axis = undefined;
+      }
     }
-    this.animationFrame = requestAnimationFrame(() => this.joystickCycle());
+    for (const index of this.gamepadStates.keys()) {
+      if (!present.has(index)) this.gamepadStates.delete(index);
+    }
+    if (!this.destroyed) this.animationFrame = requestAnimationFrame((time) => this.joystickCycle(time));
   }
 
   private isEyeDisabled (el?: Element): boolean {

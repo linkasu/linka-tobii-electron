@@ -745,3 +745,39 @@ test("destroy from a binding event stops later inputs and does not reschedule", 
     fixture.cleanup();
   }
 });
+
+test("destroy from ordinary eye-exit stops neighbor selection and later input", () => {
+  const fixture = setup({ keyboardActivation: true }, false, {
+    positions: [[0, 0], [200, 0]]
+  });
+  try {
+    fixture.watcher.onKeyboard("ArrowRight");
+    assert.deepEqual(fixture.selections, [0]);
+    fixture.element.addEventListener("eye-exit", () => fixture.watcher.destroy(), { once: true });
+    fixture.watcher.onKeyboard("ArrowRight");
+    assert.deepEqual(fixture.selections, [0], "destroy during exit must prevent the neighbor's eye-enter");
+    fixture.watcher.onKeyboard("Enter");
+    fixture.watcher.onKeyboard("ArrowRight");
+    assert.deepEqual(fixture.selections, [0]);
+    assert.deepEqual(fixture.activations, []);
+    assert.equal(fixture.pendingFrame(), false);
+  } finally { fixture.cleanup(); }
+});
+
+test("destroy from paused handoff eye-exit stops resume-lock selection and activation", () => {
+  const fixture = setup({ joystickActivation: true }, false, {
+    positions: [[0, 0], [200, 0]], locks: [1]
+  });
+  try {
+    fixture.watcher.enterWatch(fixture.element);
+    assert.deepEqual(fixture.selections, [0]);
+    fixture.settings.enabled = false;
+    fixture.element.addEventListener("eye-exit", () => fixture.watcher.destroy(), { once: true });
+    fixture.watcher.onKeyboard("joy0");
+    assert.deepEqual(fixture.selections, [0], "destroy during exit must prevent the lock's eye-enter");
+    fixture.watcher.onKeyboard("joy0");
+    assert.deepEqual(fixture.selections, [0]);
+    assert.deepEqual(fixture.activations, []);
+    assert.equal(fixture.pendingFrame(), false);
+  } finally { fixture.cleanup(); }
+});
